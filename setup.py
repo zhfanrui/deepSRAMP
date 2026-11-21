@@ -2,16 +2,18 @@ from setuptools import setup, find_packages
 
 setup(
     name='deepsramp',
-    version='0.1',
+    version='0.2',
     packages=find_packages(),
     install_requires=[
         'torch',
+        'numpy',
         'pandas',
         'scikit-learn',
-        'joblib',
         'tqdm',
-        'matplotlib',
-        'seaborn',
+        'safetensors',
+        'pyfaidx',
+        'mappy',
+        'edlib',
     ],
     entry_points={
         'console_scripts': [

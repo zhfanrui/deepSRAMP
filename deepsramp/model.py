@@ -1,6 +1,7 @@
+import json
+import random
 import torch
 from torch import nn
-import random
 from . import utils
 
 
@@ -104,42 +105,42 @@ class SRAMP(nn.Module):
             return x[:, utils.half_length]
     
 class MultiSRAMP(nn.Module):
-    def __init__(self, mode='full', halfseqlen=400, oh=True, sramp=None):
+    """deepSRAMP: SRAMP on every isoform of a site, isoform-softmax-weighted m6A logit.
+    Input is packed (only real isoforms): x [N, 1001] (sequence codes), emb [N, 1001, 12], counts [B] (isoforms per
+    site, sum = N) -> logit [B, 1]. Padding is never computed and does not enter the isoform softmax.
+    amp: fp16 autocast for the SRAMP trunk (CUDA only).
+    nbr_mute: in training, per-batch probability of replacing the neighbour-m6A features (9-11) by the
+    'no known m6A' state (centre 9/10 = cap, 11 = 0), so the model also learns to predict without m6A labels."""
+    def __init__(self, mode='full', halfseqlen=400, oh=True, sramp=None, amp=False, nbr_mute=0.0, cap=400):
         super().__init__()
         if not sramp: self.sramp = SRAMP(mode=mode, halfseqlen=halfseqlen, oh=oh)
         else: self.sramp = sramp
+        self.amp, self.nbr_mute, self.cap = amp, nbr_mute, cap
 
-    def forward(self, x, emb, *args): # Need improve
-        # bs, t, l, e = emb.shape
-        # x = x.reshape((bs*t, l))
-        # emb = emb.reshape((bs*t, l, e))
-        
-        # x = self.sramp(x, emb, *args)
-        # x = x.reshape((bs, t, 2))
-        
-        # x = nn.functional.softmax(x[:, :, 0], dim=-1) * x[:, :, -1]
-        # x = x.sum(axis=-1).unsqueeze(-1)
+    def _to_nonbr(self, emb):
+        emb = emb.clone(); emb[..., 9:12] = 0
+        emb[:, utils.half_length, 9] = self.cap; emb[:, utils.half_length, 10] = self.cap
+        return emb
 
-        # return x
+    def forward(self, x, emb, counts, *args):
+        x = x.long()
+        if self.training and self.nbr_mute and random.random() < self.nbr_mute:
+            emb = self._to_nonbr(emb)
+        if self.amp and x.is_cuda:
+            with torch.autocast('cuda', dtype=torch.float16):
+                out = self.sramp(x, emb.clone(), *args)
+            out = out.float()
+        else:
+            out = self.sramp(x, emb.clone(), *args)
+        B, T = counts.shape[0], int(counts.max())
+        g = torch.repeat_interleave(torch.arange(B, device=out.device), counts)
+        pos = torch.arange(out.shape[0], device=out.device) - torch.repeat_interleave(torch.cumsum(counts, 0) - counts, counts)
+        w = torch.full((B, T), float('-inf'), device=out.device, dtype=out.dtype)
+        l = torch.zeros((B, T), device=out.device, dtype=out.dtype)
+        w[g, pos] = out[:, 0]; l[g, pos] = out[:, -1]
+        return (nn.functional.softmax(w, dim=-1) * l).sum(axis=-1).unsqueeze(-1)
 
-        # random mute setting
-        if self.training and random.random() < 0.5:
-            emb[:, :, :, -3:] = 0
-        # if not self.training:
-        #     emb[:, :, :, -3:] = 0
-        
-        res = []
-        for i in range(utils.max_t):
-            if emb[:, i].mean() == -1: break
-            res += [self.sramp(x[:, i], emb[:, i], *args).unsqueeze(1)]
-            
-        x = torch.cat(res, axis=1)
-        x = nn.functional.softmax(x[:, :, 0], dim=-1) * x[:, :, -1]
-        x = x.sum(axis=-1).unsqueeze(-1)
-        
-        return x
 
-    
 class TriLoss(nn.Module):
     def __init__(self):
         super().__init__()
@@ -149,81 +150,26 @@ class TriLoss(nn.Module):
         loss += nn.functional.binary_cross_entropy_with_logits(x[:, -1], y[:, -1])
         return loss
 
-sw = 2
-class DeepPromise(nn.Module):
-    def __init__(self, mode='enac'):
-        super().__init__()
-        self.mode = mode
-        self.oh = Onehot(6)
-        self.uf = torch.nn.Unfold((sw, 5))
-        self.emb = nn.Linear(5, 5)
-        self.conv1 = nn.Sequential(
-            self.gen_conv_block(5, 64),
-            nn.Dropout(0.2),
-            self.gen_conv_block(64, 64),
-            nn.Dropout(0.2),
-            self.gen_conv_block(64, 64),
-            nn.Dropout(0.2),
-            self.gen_conv_block(64, 64),
-        )
-        self.head = nn.Sequential(
-            nn.Flatten(),
-            nn.Dropout(0.2),
-            nn.Linear(3712, 64),
-            nn.ReLU(),
-            nn.Dropout(0.2),
-            nn.Linear(64, 1),
-            # nn.Sigmoid(),
-        )
-        
-    def gen_conv_block(self, i, o):
-        return nn.Sequential(
-            nn.Conv1d(i, o, 5),
-            nn.ReLU(),
-            nn.MaxPool1d(2)
-        )
-        
-    def forward(self, x, emb, *args):
-        b, l = x.shape
-        x = self.oh(x)[:, :, :-1]
-        
-        if self.mode == 'enac':
-            x = x.unsqueeze(1)
-            x = self.uf(x).reshape((b, -1, 5, l-sw+1))
-            x = x.sum(axis=1) / sw
-        elif self.mode == 'embedding':
-            x = self.emb(x).transpose(1, 2)
-        elif self.mode == 'onehot':
-            x = x.transpose(1, 2)
-        else:
-            raise Exception('wrong mode')
-        x = self.conv1(x)
-        x = self.head(x)[:, 0]
-        return x
 
-class DeepPromiseEnsemble(nn.Module):
-    def __init__(self, *models):
-        super().__init__()
-        self.models = models
-        self.w = nn.Parameter(torch.tensor([0.3, 0.3, 0.3]))
-        
-    def forward(self, *x):
-        device = self.w.device
-        x = torch.cat([model(*x).unsqueeze(-1).detach().to(device) for model in self.models], dim=-1).to(device)
-        x = (self.w * x).sum(axis=-1)
-        # x = torch.clamp(x, 0, 1)
-        return x
-        
+def save_model(model, path, **config):
+    """Write path.safetensors (weights) + path.json (architecture + provenance)."""
+    from safetensors.torch import save_file
+    save_file({k: v.contiguous() for k, v in model.state_dict().items()}, f'{path}.safetensors')
+    cfg = dict(format='deepsramp', mode=model.sramp.mode, halfseqlen=model.sramp.halfseqlen, cap=model.cap,
+               half_length=utils.half_length, max_t=utils.max_t)
+    cfg.update(config)
+    with open(f'{path}.json', 'w') as f: json.dump(cfg, f, indent=2)
 
-class DPLoss(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.loss = nn.BCEWithLogitsLoss()
-    
-    def forward(self, x, y):
-        return self.loss(x, y[:, -1])
-    
-    
-# dp = DeepPromise(mode='embedding')
-# dp(torch.randint(4, (1, 601,)), 1, 1)
-# dp(torch.ones((1, 10,), dtype=torch.long), 1, 1)
+
+def load_model(path, device='cpu', amp=None):
+    """Load path.safetensors + path.json (path may end in .safetensors / .json) -> (MultiSRAMP in eval mode, config).
+    amp defaults to True on CUDA."""
+    from safetensors.torch import load_file
+    path = str(path)
+    for ext in ('.safetensors', '.json'):
+        if path.endswith(ext): path = path[:-len(ext)]
+    with open(f'{path}.json') as f: cfg = json.load(f)
+    amp = (str(device).startswith('cuda')) if amp is None else amp
+    m = MultiSRAMP(mode=cfg['mode'], halfseqlen=cfg['halfseqlen'], amp=amp, cap=cfg['cap'])
+    m.load_state_dict(load_file(f'{path}.safetensors', device='cpu'))
+    return m.to(device).eval(), cfg

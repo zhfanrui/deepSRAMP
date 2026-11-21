@@ -1,0 +1,21 @@
+{
+  "format": "deepsramp",
+  "mode": "full",
+  "halfseqlen": 400,
+  "cap": 400,
+  "half_length": 500,
+  "max_t": 32,
+  "data": "SRAMP1 full (fig1), human GRCh38/Ensembl 79 + mouse GRCm39/Ensembl 109",
+  "training": "31 epochs, Adam 1e-3, CosineAnnealingWarmRestarts(1,2), batch 128, seed 42, fp16 autocast, packed forward, nbr_mute 0.5, features 9/10 exclude the site itself and are capped at 400",
+  "test_metrics": {
+    "as_is": {
+      "AUROC": 0.947,
+      "AUPRC": 0.6247
+    },
+    "nonbr": {
+      "AUROC": 0.9431,
+      "AUPRC": 0.6139
+    }
+  },
+  "test_set": "SRAMP1 full_test (fig1), rebuilt; as_is = known m6A of the test set as neighbours, nonbr = none"
+}

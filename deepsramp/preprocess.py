@@ -1,118 +1,15 @@
-''' This file contains some functions for preprocessing the raw data '''
-
-import re
-import gzip
-import pandas as pd
+"""Site tables from GTF + FASTA. One GTF pass, sequences read on demand with pyfaidx, only the genes needed.
+    G = Genome('Homo_sapiens.GRCh38.79.gtf.gz', 'hg38.fa', ucsc_names=True)
+    df = sramp_dataset(G, 'mature_test.csv', mode='mature')
+Coordinate helpers (get_genome_pos / get_mature_pos / get_full_pos / get_drach) are the original deepSRAMP functions."""
+import gzip, re
+from collections import defaultdict
 import numpy as np
-from tqdm import tqdm
-from joblib import Parallel, delayed
-
-from . import utils
+import pandas as pd
 
 DRACH_PAT = re.compile(r'(?=([ATG][AG]AC[ATC]))')
 RRACH_PAT = re.compile(r'(?=([AG][AG]AC[ATC]))')
 
-def _read_seq(f, nfunc=lambda x: x[1:].split(' ')[0].strip().split('.')[0]):
-    ''' Process Fasta '''
-    seqs = {}
-    name = ""
-    seq = ""
-    for i in tqdm(f):
-        i = i.decode()
-        if i.startswith(">"):
-            if name: seqs[name] = seq
-            name = nfunc(i)
-            seq = ""
-        else:
-            seq += i.strip().upper()
-    seqs[name] = seq
-    return seqs
-
-def read_seq(filename):
-    ''' Read Fasta '''
-    openfunc = gzip.open if filename.endswith('gz') else open
-    with openfunc(filename, 'rb') as f:
-        seqs = _read_seq(f)
-    return seqs
-
-def read_gtf(filename):
-    ''' Read GTF '''
-    gtf = pd.read_csv(filename, sep='\t', comment='#', header=None)
-    gtf = gtf[gtf[2].isin(['exon', 'CDS'])]
-    gtf[0] = gtf[0].astype('str').str.split('.', expand=True)[0]
-    gtf = gtf[gtf[0].str.len() < 5]
-    gtf[8] = gtf[8].apply(lambda x: dict(map(lambda y: y.split(' ', 1), x.split('; ')[:-1])))
-    gtf['id'] = gtf[8].apply(lambda x: x['gene_id'].strip('"'))
-    gtf['gene'] = gtf[8].apply(lambda x: x['gene_name'].strip('"') if 'gene_name' in x else None)
-    gtf['trans'] = gtf[8].apply(lambda x: x['transcript_id'].strip('"'))
-    gtf['biotype'] = gtf[8].apply(lambda x: x['transcript_biotype'].strip('"'))
-    gtf['range'] = gtf.apply(lambda x: (x[3]-1, x[4]), axis=1)
-    gtf['length'] = gtf[4] - gtf[3] + 1
-    return gtf
-
-def complement(s):
-    ''' Return complement of nucleotide sequence '''
-    for i, j in zip("AGCT", "1234"):
-        s = s.replace(i, j)
-    for i, j in zip("1234", "TCGA"):
-        s = s.replace(i, j)
-    return s
-
-def get_mature_splice(gtf, seqs, biotype='protein_coding', grp=['gene', 'trans'], keepmax=False):
-    ''' Get mature splice junction from GTF object '''
-    sdf = gtf[
-        ((gtf['biotype'] == biotype) if biotype else True) &
-        (gtf[2] == 'exon')
-    ].groupby(grp).agg({
-        0: lambda x: x.tolist()[0],
-        6: lambda x: x.tolist()[0],
-        'range': lambda x: x.tolist(),
-        'length': 'sum',
-    })
-    if keepmax:
-        sdf = sdf.reset_index().groupby(grp[0]).apply(
-            lambda x: x[x.length == x.length.max()].sample(1)
-        ).set_index(grp)
-    sdf['splice'] = sdf.apply(lambda x: set([0] + np.cumsum([i[1] - i[0] for i in x.range]).tolist()), axis=1)
-    sdf['min'] = sdf.apply(lambda x: min(i[0] for i in x.range), axis=1)
-    sdf['max'] = sdf.apply(lambda x: max(i[1] for i in x.range), axis=1)
-    sdf['seq'] = sdf.apply(lambda x: ''.join([seqs[x[0]][i:j] if x[6] == '+' else complement(seqs[x[0]][i:j][::-1]) for i, j in x.range]), axis=1)
-    return sdf
-
-def get_mature_cds(gtf, sdf, biotype='protein_coding', grp=['gene', 'trans']):
-    ''' Get mature CDS region from GTF object '''
-    ndf = gtf[((gtf['biotype'] == biotype) if biotype else True) & (gtf[2] == 'CDS')].groupby(grp).agg({
-        'range': lambda x: x.tolist(),
-    })
-    ndf['range'] = ndf.apply(lambda x: (min(i[0] for i in x.range), max(i[1] for i in x.range)), axis=1)
-    ndf.columns = ['cds']
-    ndf = ndf.merge(sdf, left_index=True, right_index=True, how='right')
-    ndf['cds'] = ndf.apply(lambda x: x.cds if x.cds==x.cds else (0, 0), axis=1)
-    ndf['cds'] = ndf.apply(lambda x: set((get_mature_pos(x.cds[0], x) + (1 if x[6] == '-' else 0), get_mature_pos(x.cds[1]-1, x) + (1 if x[6] == '+' else 0))), axis=1)
-    return ndf
-
-def get_full_splice(sdf, seqs):
-    ''' Get full splice junction from mature splice jucntion object '''
-    # ndf = gtf[(gtf['biotype'] == biotype) & (gtf[2] == 'transcript')].set_index(grp)[[3, 4]]
-    # ndf = sdf.merge(ndf, left_index=True, right_index=True)
-    # ndf['splice'] = ndf.apply(lambda x: [i[0] - x[3] + 1 if x[6] == '+' else x[4] - i[1] for i in x.range], axis=1)
-    ndf = sdf.copy()
-    ndf['splice'] = ndf.apply(lambda x: sum([[i, j] for i, j in x.range], []), axis=1)
-    ndf['splice'] = ndf.apply(lambda x: set(i - x['min'] if x[6] == '+' else x['max'] - i for i in x.splice), axis=1)
-    ndf['seq'] = ndf.apply(lambda x: seqs[x[0]][x['min']:x['max']] if x[6] == '+' else complement(seqs[x[0]][x['min']:x['max']][::-1]), axis=1)
-    ndf['length'] = ndf.seq.apply(len)
-    return ndf
-
-def get_full_cds(gtf, sdf, biotype='protein_coding', grp=['gene', 'trans']):
-    ''' Get full CDS region from GTF object '''
-    ndf = gtf[((gtf['biotype'] == biotype) if biotype else True) & (gtf[2] == 'CDS')].groupby(grp).agg({
-        'range': lambda x: x.tolist(),
-    })
-    ndf['range'] = ndf.apply(lambda x: (min(i[0] for i in x.range), max(i[1] for i in x.range)), axis=1)
-    ndf.columns = ['cds']
-    ndf = ndf.merge(sdf, left_index=True, right_index=True)
-    ndf['cds'] = ndf.apply(lambda x: set((get_full_pos(x.cds[0], x) + (1 if x[6] == '-' else 0), get_full_pos(x.cds[1]-1, x) + (1 if x[6] == '+' else 0))), axis=1)
-    return ndf
 
 def get_genome_pos(pos, sdf, mode='mature'):
     ''' Get the genome position of the transcript position with through the transcript row in GTF object '''
@@ -152,48 +49,6 @@ def get_full_pos(k, sdf):
             return sdf['max']-k-1
     return -1
 
-def get_trans(ch, st, pos, sdf):
-    ''' Get transcripts by searching chromsome, strand and genome position in GTF object '''
-    # tsdf = sdf[(sdf[0] == ch) & (sdf[6] == st)]
-    # tsdf = tsdf[(tsdf['min'] <= pos) & (tsdf['max'] > pos)]
-    # tsdf = sdf.query(f'(0 == "{ch}") & (6 == "{st}")')
-    # tsdf = tsdf.query('(min <= @pos) & (max > @pos)')
-
-    tsdf = sdf[(sdf[0] == ch)]
-    tsdf = tsdf[(tsdf[6] == st)]
-    tsdf = tsdf[(tsdf['min'] <= pos)]
-    tsdf = tsdf[(tsdf['max'] > pos)]
-    return tsdf
-
-def read_m6a_bed(file, name, ndf, pat, get_pos):
-    ''' Reading single m6A bed file '''
-    m6adf = pd.read_csv(file, sep='\t', header=None)
-    m6adf = m6adf[m6adf[0].apply(len) < 6]
-    m6adf[0] = m6adf[0].str.slice(3).replace({'M': 'MT'})
-    tqdm.pandas(desc=name)
-    m6adf['pos'] = m6adf.progress_apply(lambda x: [
-        [
-            i.Index[0], # gene,
-            i.Index[1], # trans,
-            (lambda y: y if y != -1 and len(re.findall(pat, i.seq[y-2:y+3])) else -1)(get_pos(x[1], i)),
-            i.length # for max length
-        ] for i in get_trans(x[0], x[5], x[1], ndf).itertuples()
-    ], axis=1)
-    m6adf['pos'] = m6adf.pos.apply(lambda x: [i for i in x if i[2] != -1]) # drop -1
-    m6adf['pos'] = m6adf.pos.apply(lambda x: [max(x, key=lambda y: y[3])[:3]] if x else []) # keep max length
-    res = pd.DataFrame(sum(m6adf.pos, []), columns=ndf.index.names+[name])
-    res = res[res[name] != -1]
-    res = res.groupby(ndf.index.names).agg(set)
-    return res
-
-def read_m6a_beds(files, names, ndf, pat=DRACH_PAT, get_pos=get_mature_pos):
-    ''' Reading m6A bed files parallelly '''
-    dfs = Parallel(n_jobs=20)([delayed(read_m6a_bed)(file, name, ndf, pat, get_pos) for file, name in zip(files, names)])
-    df = pd.concat(dfs, axis=1)
-    df['m6a_pos'] = df.apply(lambda x: set(sum([list(i) for i in x if utils.isnotna(x)], [])), axis=1)
-    df = pd.concat([ndf, df], axis=1)
-    return df
-
 def get_drach(seq, pat):
     ''' Get all [pat] locations from sequence '''
     drach = set()
@@ -203,7 +58,106 @@ def get_drach(seq, pat):
         drach.add(pos)
     return drach
 
-def get_m6a_neg(sdf, pos_label='m6a_pos', pat=DRACH_PAT):
-    ''' Get [pat] locations that not in [pos_label] column '''
-    sdf['m6a_neg'] = sdf.apply(lambda x: get_drach(x.seq, pat)-utils.notnaor(x[pos_label], set()), axis=1)
-    return sdf
+COMP = str.maketrans('ACGT', 'TGCA')   # same as the original complement() (only A/C/G/T swapped)
+COLS = ['trans', 'cds', 0, 6, 'range', 'length', 'splice', 'min', 'max', 'seq']
+
+
+class _R(dict):
+    __getattr__ = dict.__getitem__
+
+
+def read_tx(gtf, biotype='protein_coding'):
+    """exon/CDS rows, chrom.split('.')[0] with len < 5. biotype='protein_coding': exons + CDS of protein_coding
+    transcripts; biotype=None: exons of all transcripts, CDS only from protein_coding (v1 defaults)."""
+    tx = {}
+    op = gzip.open if str(gtf).endswith('gz') else open
+    with op(gtf, 'rt') as f:
+        for line in f:
+            if line[0] == '#': continue
+            c = line.rstrip('\n').split('\t')
+            if c[2] not in ('exon', 'CDS'): continue
+            ch = c[0].split('.')[0]
+            if len(ch) >= 5: continue
+            pc = 'transcript_biotype "protein_coding"' in c[8]
+            if not pc and (biotype is not None or c[2] == 'CDS'): continue
+            t = re.search(r'transcript_id "([^"]+)"', c[8]).group(1)
+            d = tx.get(t)
+            if d is None:
+                d = tx[t] = {'id': re.search(r'gene_id "([^"]+)"', c[8]).group(1), 0: ch, 6: c[6], 'exons': [], 'cdsr': []}
+            (d['exons'] if c[2] == 'exon' else d['cdsr']).append((int(c[3]) - 1, int(c[4])))
+    return {t: d for t, d in tx.items() if d['exons']}
+
+
+class Genome:
+    """gtf + fasta (pyfaidx, .fai created if missing). ucsc_names: FASTA uses chr1.., chrM; mt_fasta: take MT from
+    another FASTA (e.g. hg38 chrM = rCRS for UCSC hg19)."""
+    def __init__(self, gtf, fasta, ucsc_names=False, mt_fasta=None, biotype='protein_coding'):
+        import pyfaidx
+        self.tx = read_tx(gtf, biotype)
+        self.fa = pyfaidx.Fasta(str(fasta), sequence_always_upper=True)
+        self.fa_mt = pyfaidx.Fasta(str(mt_fasta), sequence_always_upper=True) if mt_fasta else None
+        self.fname = (lambda c: 'chrM' if c == 'MT' else 'chr' + c) if ucsc_names else (lambda c: c)
+        self.by_gene = defaultdict(list)
+        for t in sorted(self.tx, key=lambda t: (self.tx[t]['id'], t)):
+            self.by_gene[self.tx[t]['id']].append(t)
+        self.cache = {}
+
+    def sub(self, ch, a, b, strand):
+        fa = self.fa_mt if (ch == 'MT' and self.fa_mt) else self.fa
+        s = str(fa[self.fname(ch)][a:b])
+        return s if strand == '+' else s[::-1].translate(COMP)
+
+    def rec(self, t, mode='mature'):
+        """ndf row of transcript t (mature: get_mature_splice + get_mature_cds; full: get_full_splice + get_full_cds;
+        None for full-mode transcripts without CDS)."""
+        key = (t, mode)
+        if key in self.cache: return self.cache[key]
+        d = self.tx[t]; rng = d['exons']
+        r = _R({'trans': t, 0: d[0], 6: d[6], 'range': rng, 'min': min(i for i, _ in rng), 'max': max(j for _, j in rng)})
+        if mode == 'mature':
+            r['length'] = int(sum(j - i for i, j in rng))
+            r['splice'] = set([0] + np.cumsum([j - i for i, j in rng]).tolist())
+            r['seq'] = ''.join(self.sub(d[0], i, j, d[6]) for i, j in rng)
+            cds = (min(a for a, _ in d['cdsr']), max(b for _, b in d['cdsr'])) if d['cdsr'] else (0, 0)
+            r['cds'] = set((get_mature_pos(cds[0], r) + (1 if r[6] == '-' else 0), get_mature_pos(cds[1] - 1, r) + (1 if r[6] == '+' else 0)))
+        else:
+            if not d['cdsr']:
+                self.cache[key] = None; return None
+            r['splice'] = set(i - r['min'] if r[6] == '+' else r['max'] - i for i in sum([[i, j] for i, j in rng], []))
+            r['seq'] = self.sub(d[0], r['min'], r['max'], d[6])
+            r['length'] = len(r['seq'])
+            cds = (min(a for a, _ in d['cdsr']), max(b for _, b in d['cdsr']))
+            r['cds'] = set((get_full_pos(cds[0], r) + (1 if r[6] == '-' else 0), get_full_pos(cds[1] - 1, r) + (1 if r[6] == '+' else 0)))
+        self.cache[key] = r
+        return r
+
+
+def sramp_dataset(G, csv, mode='mature', downsample=False):
+    """== fig1.ipynb get_sramp_dataset_all: SRAMP1-style csv (TranscriptID, Position 1-based, Class +-1) -> one row per
+    (genomic site, isoform of its gene) with pos, label, grp; DRACH filter on the listed transcript; downsample: 1:1
+    negatives with pandas .sample (seed np.random beforehand for repeatability)."""
+    train = pd.read_csv(csv)
+    train['Class'] = (train['Class'] + 1) // 2
+    train['Position'] -= 1
+    keep = []
+    for _, trans, pos, claz in train.itertuples():
+        r = G.rec(trans, mode) if trans in G.tx else None
+        keep.append(1 if r is not None and DRACH_PAT.findall(r['seq'][pos - 2:pos + 3]) else 0)
+    train['keep'] = keep
+    train = train[train.keep == 1]
+    if downsample:
+        p = train[train.Class == 1]
+        n = train[train.Class == 0].sample(p.shape[0])
+        train = pd.concat([p, n], axis=0)
+    out, idx = [], []
+    for _, trans, pos, claz, _k in train.itertuples():
+        r = G.rec(trans, mode)
+        g = get_genome_pos(pos, r, mode=mode)
+        for t in G.by_gene[G.tx[trans]['id']]:
+            k = G.rec(t, mode)
+            if k is None: continue
+            p2 = get_mature_pos(g, k) if mode == 'mature' else get_full_pos(g, k)
+            if p2 == -1: continue
+            out.append([k[c] for c in COLS] + [p2, claz, k[0] + k[6] + str(g)]); idx.append(G.tx[t]['id'])
+    df = pd.DataFrame(out, columns=COLS + ['pos', 'label', 'grp'], index=pd.Index(idx, name='id'))
+    return df.dropna()

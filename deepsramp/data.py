@@ -1,267 +1,159 @@
-import pandas as pd
+"""Features and datasets.
+
+Site tables have one row per (site group, isoform) with columns trans, pos, label, grp, seq, splice, cds, ...
+(preprocess.sramp_dataset / inference). Sites are grouped by grp (<= utils.max_t isoforms, in table order); items
+contain the real isoforms only and collate() concatenates them:
+    ((x [N, 1001] uint8, emb [N, 1001, 12] float32, counts [B]), y [B, 1])
+Neighbour-m6A features (9-11) come from the label-1 rows of the same transcript, excluding the site itself
+(features 9/10: distance to the nearest other known m6A downstream / upstream, capped at `cap`).
+"""
+from multiprocessing import Pool
+from pathlib import Path
+
 import numpy as np
-from tqdm import tqdm
-import pickle
-import joblib, os
-from joblib import Parallel, delayed
-from sklearn.model_selection import train_test_split
-from torch.utils.data import Dataset, DataLoader
+import pandas as pd
 import torch
-from torch import nn
+from torch.utils.data import Dataset, DataLoader
+
 from . import utils
 
+HALF, BIG = utils.half_length, 2147483647
+L = 2 * HALF + 1
+CODE = np.full(256, 4, np.int64)             # 'ATCGNZ' -> 0..5, anything else -> N (4)
+for _i, _c in enumerate('ATCGNZ'):
+    CODE[ord(_c)] = _i
 
-class MultiDS(Dataset):
-    def __init__(self, data):
-        self.data = data.reset_index(drop=True).to_dict()
-        
-    def __len__(self):
-        return len(self.data['label'])
-    
-    def __getitem__(self, idx):
-        current_sample = torch.tensor(self.data['x1'][idx], dtype=torch.long)
-        n = len(current_sample)
-        current_sample = nn.functional.pad(current_sample, (0, 0, 0, utils.max_t-n), 'constant', 5)
-        
-        current_emb = torch.tensor(np.array(self.data['x2'][idx]), dtype=torch.float)
-        current_emb = nn.functional.pad(current_emb, (0, 0, 0, 0, 0, utils.max_t-n), 'constant', -1)
-        
-        current_target = torch.tensor([(self.data['label'][idx][-1])], dtype=torch.float)
-        
-        return (current_sample, current_emb), current_target
 
-def dffea_multi(df, pos_label='m6a_pos', neg_label='m6a_neg'):
-    # partition = 10
-    # perpar = ngenes // partition + 1
-    # neg_df = Parallel(n_jobs=partition)(delayed(task_multi)(res[res.id.isin(genes[i*perpar:(i+1)*perpar])])  for i in range(partition))
-    
-    x = Parallel(n_jobs=10)(delayed(task_multi)(i.to_dict(), i.pos, pos_label, neg_label) for enst, i in tqdm(df.iterrows(), total=df.shape[0]))
-    return list(zip(*x))
+def genseq(seq, k, w=HALF):
+    """Sequence codes of the window k-w .. k+w ('Z' outside the transcript)."""
+    s = 'Z' * max(0, w - k) + seq[max(k - w, 0):k + w + 1]
+    s += 'Z' * (k + w + 1 - len(seq)) if k + w + 1 > len(seq) else ''
+    return CODE[np.frombuffer(s.encode(), np.uint8)]
 
-def task_multi(i, k, pos_label, neg_label):
-    return (
-        genseq(i['seq'], k, utils.half_length),
-        genemb(i['seq'], k, utils.half_length, i, pos_label),
-    )
 
-def df2ds_multi(traindf, agg=True, return_grp=False):
-    tdf = traindf[['trans', 'pos', 'label']].groupby(['label', 'trans']).agg(set)
-    try:
-        pos = tdf.loc[1]
-        pos.columns = ['m6a_pos']
-    except:
-        pos = pd.DataFrame(columns=['m6a_pos'])
-    try:
-        neg = tdf.loc[0]
-        neg.columns = ['m6a_neg']
-    except:
-        neg = pd.DataFrame(columns=['m6a_neg'])
-        
+def structure_feats(length, splice, cds, k, w=HALF):
+    """Features 0-8: relative position, CDS membership / distances, splice sites, exon length / index / distances."""
+    splice = sorted(splice)
+    idx = np.arange(k - w, k + w + 1)
+    F = np.zeros((2 * w + 1, 9), np.float64)
+    F[:, 0] = idx / length
+    mn, mx = min(cds), max(cds)
+    F[:, 1] = (mn <= idx) & (idx < mx)
+    F[:, 2] = (idx - mn) / length; F[:, 3] = (idx - mx) / length
+    F[:, 4] = np.isin(idx, splice)
+    ne = len(splice) - 1
+    for j in range(ne):
+        l, r = splice[j], splice[j + 1]; cond = (l <= idx) & (idx < r)
+        F[cond, 5] = (r - l) / length; F[cond, 6] = j / ne
+        F[cond, 7] = (idx - l)[cond] / length; F[cond, 8] = (idx - r)[cond] / length
+    return F.astype(np.float32)
+
+
+def nbr_feats(pos_set, k, cap=400):
+    """Feature 9 / 10 (centre only): distance to the nearest known m6A other than k downstream / upstream, capped
+    at cap (no neighbour -> cap). Feature 11: known m6A positions (other than k) in the window."""
+    S = set(pos_set) - {k}
+    d = np.array(sorted(S | {BIG}), dtype=np.int64) - k; d[(d < 1) | (d > cap)] = cap
+    d2 = k - np.array(sorted(S | {-BIG}), dtype=np.int64); d2[(d2 < 1) | (d2 > cap)] = cap
+    f11 = np.isin(np.arange(k - HALF, k + HALF + 1), list(S))
+    return np.float32(d.min()), np.float32(d2.min()), f11.astype(np.float32)
+
+
+def genemb(seq, k, w, df, pos_label='m6a_pos', cap=400):
+    """[2w+1, 12] float32 features of transcript row df (splice, cds, pos_label) at position k."""
+    P = df[pos_label] if isinstance(df[pos_label], (set, frozenset, list)) else set()
+    F = np.zeros((2 * w + 1, 12), np.float32)
+    F[:, :9] = structure_feats(len(seq), df['splice'], df['cds'], k, w)
+    F[w, 9], F[w, 10], F[:, 11] = nbr_feats(P, k, cap)
+    return F
+
+
+def _prep(df):
+    """Per-transcript known m6A positions (label-1 rows) -> column m6a_pos."""
+    tdf = df[['trans', 'pos', 'label']].groupby(['label', 'trans']).agg(set)
+    pos = tdf.loc[1].rename(columns={'pos': 'm6a_pos'}) if 1 in tdf.index.get_level_values(0) else pd.DataFrame(columns=['m6a_pos'])
+    neg = tdf.loc[0].rename(columns={'pos': 'm6a_neg'}) if 0 in tdf.index.get_level_values(0) else pd.DataFrame(columns=['m6a_neg'])
     tdf = pos.merge(neg, left_index=True, right_index=True, how='outer')
-    traindf = traindf.merge(tdf, left_on='trans', right_index=True)
+    return df.merge(tdf, left_on='trans', right_index=True)
 
-    traindf['x1'], traindf['x2'] = dffea_multi(traindf)
-    if agg:
-        traindf = traindf[['x1', 'x2', 'grp', 'label']].groupby('grp').agg(list)
-        if return_grp:
-            return MultiDS(traindf), traindf.index
-        else:
-            return MultiDS(traindf)
-    else: 
-        traindf['label'] = traindf['label'].apply(lambda x: [x])
-        return DS(traindf[['x1', 'x2', 'label']].to_numpy().tolist())
 
-class DS(Dataset):
-    def __init__(self, data):
-        self.data = data
+class PackedDS(Dataset):
+    """nonbr=True: no m6A labels at all (empty known-site sets) -- the setting for prediction without known sites."""
+    def __init__(self, df, cap=400, nonbr=False):
+        self.cap = cap
+        d = _prep(df).reset_index(drop=True)
+        self.rows = d[['trans', 'seq', 'pos', 'splice', 'cds', 'm6a_pos']].to_dict('records')
+        for r in self.rows:
+            r['m6a_pos'] = set() if nonbr or not isinstance(r['m6a_pos'], (set, frozenset)) else r['m6a_pos']
+        g = d[['grp', 'label']].copy(); g['ridx'] = np.arange(len(d))
+        g = g.groupby('grp').agg(list)
+        self.grp, self.members, self.labels = g.index, g['ridx'].tolist(), g['label'].tolist()
 
     def __len__(self):
-        return len(self.data)
+        return len(self.members)
+
+    def _struct(self, r, row):
+        k = int(row['pos'])
+        return genseq(row['seq'], k).astype(np.uint8), structure_feats(len(row['seq']), row['splice'], row['cds'], k)
 
     def __getitem__(self, idx):
-        current_sample = torch.tensor(self.data[idx][0], dtype=torch.long)
-        current_emb = torch.tensor(self.data[idx][1], dtype=torch.float)
-        current_target = torch.tensor(self.data[idx][-1], dtype=torch.float)
+        mem = self.members[idx][:utils.max_t]; n = len(mem)
+        x = np.empty((n, L), np.uint8); e = np.zeros((n, L, 12), np.float32)
+        for t, r in enumerate(mem):
+            row = self.rows[r]; k = int(row['pos'])
+            x[t], e[t, :, :9] = self._struct(r, row)
+            e[t, HALF, 9], e[t, HALF, 10], e[t, :, 11] = nbr_feats(row['m6a_pos'], k, self.cap)
+        return torch.from_numpy(x), torch.from_numpy(e), torch.tensor([self.labels[idx][-1]], dtype=torch.float)
 
-        return (current_sample, current_emb), current_target
 
-def df2ds(df, downsample=False, neg_ratio=1, pos_label='m6a_pos', neg_label='m6a_neg'):
-    tasklist = []
-    for enst, i in tqdm(df.iterrows(), total=df.shape[0]):
-        if utils.isnotna(i[pos_label]):
-            if utils.isna(i[neg_label]) or len(i[neg_label]) == 0:
-                i[neg_label] = set()
-                ratio = 0
-            else:
-                ratio = len(i[pos_label]) / len(i[neg_label]) * neg_ratio
+def _cache_paths(prefix):
+    Path(prefix).parent.mkdir(parents=True, exist_ok=True)
+    return Path(f'{prefix}_seq.npy'), Path(f'{prefix}_emb09.npy'), Path(f'{prefix}_rows.pkl')
 
-            for k in sorted(i[pos_label] | i[neg_label]):
-                if downsample and k in i[neg_label] and np.random.random() > ratio: continue
-                tasklist += [delayed(task)(i.to_dict(), k, pos_label, neg_label)]
 
-    with utils.tqdm_joblib(tqdm(total=len(tasklist))) as pbar:
-        x = Parallel(n_jobs=10)(tasklist)
+def _cache_work(args):
+    i, row = args; k = int(row['pos'])
+    return i, genseq(row['seq'], k).astype(np.int8), structure_feats(len(row['seq']), row['splice'], row['cds'], k)
 
-    return DS(x)
 
-def task(i, k, pos_label, neg_label):
-    return (
-        genseq(i['seq'], k, utils.half_length),
-        genemb(i['seq'], k, utils.half_length, i, pos_label),
-        genm6a(i['seq'], k, utils.half_length, i, pos_label, neg_label)[utils.half_length]
-    )
+def build_cache(df, prefix, workers=8):
+    """Precompute sequence codes + features 0-8 (label independent) of every isoform row into numpy memmaps."""
+    ds = PackedDS(df); n = len(ds.rows); ps, pe, pr = _cache_paths(prefix)
+    S = np.lib.format.open_memmap(ps, mode='w+', dtype=np.int8, shape=(n, L))
+    E = np.lib.format.open_memmap(pe, mode='w+', dtype=np.float32, shape=(n, L, 9))
+    with Pool(workers) as pool:
+        for i, s, e in pool.imap_unordered(_cache_work, enumerate(ds.rows), chunksize=256):
+            S[i] = s; E[i] = e
+    S.flush(); E.flush()
+    utils.save([(r['trans'], int(r['pos'])) for r in ds.rows], pr)
 
-def ds2dl(ds, drop_last=False, num_workers=0, shuffle=True, batch_size=256):
-    return DataLoader(ds, shuffle=shuffle, batch_size=batch_size, drop_last=drop_last, num_workers=num_workers)
 
-def backseq(s):
-    d = dict(zip(range(6), 'AUCGNN'))
-    rs = ''
-    for i in s.tolist():
-        rs += d[i]
-    return rs
+class CachedPackedDS(PackedDS):
+    """PackedDS reading sequence codes and features 0-8 from build_cache(); features 9-11 computed per item."""
+    def __init__(self, df, prefix, **kw):
+        super().__init__(df, **kw)
+        self.ps, self.pe, pr = _cache_paths(prefix)
+        keys = utils.load(pr)
+        assert len(keys) == len(self.rows) and all((r['trans'], int(r['pos'])) == k for r, k in zip(self.rows, keys)), 'cache/row mismatch'
+        self.S = self.E = None
 
-def read_data(filename='all.pk'):
-    with open(filename, 'rb') as f:
-        pretrainds = pickle.load(f)
-    return pretrainds
+    def _struct(self, r, row):
+        if self.S is None:
+            self.S = np.load(self.ps, mmap_mode='r'); self.E = np.load(self.pe, mmap_mode='r')
+        return self.S[r], self.E[r]
 
-def splitdf(df, test_size=0.2, label='y'):
-    p_train, p_test = train_test_split(df, test_size=test_size, random_state=42, stratify=df[label])
-    return p_train, p_test
 
-def ssum(l, s=0):
-    for i in tqdm(l):
-        s += i
-    return s
+def df2ds_multi(df, return_grp=False, cap=400, nonbr=False):
+    ds = PackedDS(df, cap=cap, nonbr=nonbr)
+    return (ds, ds.grp) if return_grp else ds
 
-def gencl(k, i):
-    r1, r2 = None, None
-    for ds in i.index:
-        if isinstance(ds, int) or '_' not in ds or ds in ['m6a_pos', 'm6a_neg']: continue
-        j = ds.split('_')
-        if r1 is None:
-            r1 = np.zeros(int(j[2].split('/')[1]))
-            r2 = np.zeros(int(j[3].split('/')[1]))
-        if isinstance(i[ds], set) and k in i[ds]:
-            r1[int(j[2].split('/')[0])] = 1
-            r2[int(j[3].split('/')[0])] = 1
-    if sum(r1) == 0:
-        r1[:] = 1
-        r2[:] = 1
-    return np.concatenate([r1, r2])
 
-def genseq(seq, k, w):
-    s = ""
-    if k - w < 0:
-        s += "Z" * (w-k)
-    s += seq[max(k-w, 0):k+w+1]
-    if k + w + 1 > len(seq):
-        s += "Z" * (k + w + 1 - len(seq))
-    base = 'ATCGNZ'
-    dic = dict(zip(base, range(len(base))))
-    sl = [dic[i] if i in base else dic['N'] for i in s]
-    # sl = []
-    # for i in s:
-    #     if i in base: sl.append(dic[i])
-    #     else: sl.append(dic['N'])
-    return sl
+def collate(batch):
+    xs, es, ys = zip(*batch)
+    counts = torch.tensor([len(x) for x in xs], dtype=torch.long)
+    return (torch.cat(xs), torch.cat(es), counts), torch.stack(ys)
 
-def keep_middle(arr):
-    arr[:utils.half_length] = 0
-    arr[utils.half_length+1:] = 0
-    return arr
 
-def genemb(seq, k, w, df, pos_label='m6a_pos'):
-    fea = []
-    length = len(seq)
-
-    splices = sorted(df['splice'])
-    n_exon = len(splices) - 1
-
-    idx = np.arange(k-w, k+w+1)
-
-    # position
-    fea += [idx / length]
-
-    mincds, maxcds = min(df['cds']), max(df['cds'])
-
-    # cds
-    fea += [(mincds <= idx) & (idx < maxcds)]
-
-    # ssc
-    fea += [((idx - mincds) / length)]
-    fea += [((idx - maxcds) / length)]
-
-    # splice
-    fea += [np.isin(idx, splices)]
-
-    # exon length
-    tfea = [np.zeros(2*w+1) for i in range(4)]
-    for j in range(n_exon):
-        l, r = splices[j], splices[j+1]
-        exon_len = (r - l) / length
-
-        cond = (l <= idx) & (idx < r)
-
-        tfea[0][cond] = exon_len
-        tfea[1][cond] = j / n_exon
-        tfea[2][cond] = (idx - l)[cond] / length
-        tfea[3][cond] = (idx - r)[cond] / length
-
-    fea += tfea
-
-    # m6a
-    if utils.isna(df[pos_label]): df[pos_label] = set()
-    m6a = np.array([list(df[pos_label] | set([2147483647]))]) - idx.reshape((-1, 1))
-    m6a[m6a<1] = 200
-    # m6a = np.where(m6a < 1, length - idx.reshape((-1, 1)), m6a)
-    # m6a[m6a>200] = 200
-    m6a = keep_middle(m6a)
-    fea += [m6a.min(axis=1)]
-
-    m6a = idx.reshape((-1, 1)) - np.array([list(df[pos_label] | set([-2147483647]))])
-    m6a[m6a<1] = 200
-    # m6a = np.where(m6a < 1, idx.reshape((-1, 1)), m6a)
-    # m6a[m6a>200] = 200
-    m6a = keep_middle(m6a)
-    fea += [m6a.min(axis=1)]
-
-    m6a = np.isin(idx, list(df[pos_label] - set([k])))
-    fea += [m6a]
-
-#     m6a = np.array(df[f'{fro1}_exp']).repeat(idx.shape[0])
-#     m6a = keep_middle(m6a)
-#     fea += [m6a]
-
-    fea = np.array(fea).T
-    return fea
-
-def genm6a(seq, k, w, df, pos_label='m6a_pos', neg_label='m6a_neg'):
-    fea = []
-    idx = np.arange(k-w, k+w+1)
-
-    # fea += [np.isin(idx, list(df['splice']))]
-    # fea += [np.isin(idx, list(df['cds']))]
-    parr = np.isin(idx, list(df[pos_label]))
-    narr = np.isin(idx, list(df[neg_label]))
-    fea += [2*parr + narr - 1]
-    fea = np.array(fea).T
-    return fea
-
-def genei(df, k):
-    sp = sorted(df['splice'])
-    sp1 = sp[::2]
-    sp2 = sp[1::2]
-    for i, j in zip(sp1, sp2):
-        if i <= k < j:
-            return 1
-    return 0
-
-def integrate_pred(pred, res):
-    res['drach'] = res.apply(lambda x: sorted((x.m6a_pos if x.m6a_pos == x.m6a_pos else set()) | x.m6a_neg), axis=1)
-    res['drach_len'] = res.apply(lambda x: len(x.drach), axis=1)
-    res['drach_len'] = np.cumsum([0]+res.drach_len.tolist())[:-1]
-    allsites = sum(res.apply(lambda x: [[x.name, i, pred[x.drach_len + idx]] for idx, i in enumerate(x.drach)], axis=1), [])
-    allsites = pd.DataFrame(allsites, columns=[0, 1, 'pretrain'])
-    return allsites
+def ds2dl(ds, drop_last=False, num_workers=0, shuffle=True, batch_size=128):
+    return DataLoader(ds, shuffle=shuffle, batch_size=batch_size, drop_last=drop_last, num_workers=num_workers,
+                      collate_fn=collate, pin_memory=torch.cuda.is_available(), persistent_workers=num_workers > 0)
